@@ -4,17 +4,18 @@
 // move sequence to /output/<id>/solution.txt, half-turn metric.
 //
 // How it differs from a plain first-solution two-phase solver: the search does not stop at the first solution.
-// For every cube it keeps hunting for shorter ones under a fixed budget of search nodes, over two views of the
-// cube (the cube itself and its inverse, whose solution is inverted back), enumerating phase-1 solutions by
-// increasing depth and solving phase 2 optimally for each phase-1 prefix under the best total length found so
-// far. All budgets are node counts, never the clock, so two executions do exactly the same work and write the
-// same bytes.
+// For every cube it keeps hunting for shorter ones under a fixed budget of search nodes, over six views of the
+// cube (three whole-cube rotation relabellings, each with the cube itself and its inverse, whose solution is
+// inverted back), enumerating phase-1 solutions by increasing depth and solving phase 2 optimally for each
+// phase-1 prefix under the best total length found so far. All budgets are node counts, never the clock, so
+// two executions do exactly the same work and write the same bytes.
 //
 // The algorithm: phase 1 brings the cube into the subgroup <U, D, R2, F2, L2, B2> (orientations solved, the
 // four middle-slice edges in the slice), guided by BFS pruning tables over (twist, slice), (flip, slice) and
 // the joint (twist, flip) orientations; phase 2 solves inside the subgroup with pruning tables over (corner
-// permutation, slice permutation, parity) and (edge permutation, slice permutation, parity). Both phases
-// visit their children in increasing heuristic order (phase 1 near the root, phase 2 throughout), so short
+// permutation, slice permutation, parity) and (edge permutation, slice permutation, parity). Phase 2 visits
+// its children in increasing heuristic order throughout, and phase 1 does so down to depth 8, keyed there on
+// the two slice pruning tables (the full three-table distance still prunes every node on entry), so short
 // solutions surface early and tighten the bound for everything after. Coordinates are the standard ones:
 // twist (3^7), flip (2^11), and subset-permutation coordinates ranked with the combinatorial number system.
 // All tables are built in memory at startup; nothing is read but the inputs.
@@ -319,20 +320,11 @@ function initTables() {
   mvSlice = new Int32Array(N_SLICE * 18);
   for (let s = 0; s < N_SLICE; s++) for (let m = 0; m < 18; m++) mvSlice[s * 18 + m] = (mvFrToBr[(s * 24) * 18 + m] / 24) | 0;
 
-  prTwistSlice = buildPruning(twistCoord.size * N_SLICE, SLICE_SOLVED, ALL_MOVES, (i, m) => {
-    const slice = i % N_SLICE, twist = (i / N_SLICE) | 0;
-    return mvTwist[twist * 18 + m] * N_SLICE + mvSlice[slice * 18 + m];
-  });
-  prFlipSlice = buildPruning(flipCoord.size * N_SLICE, SLICE_SOLVED, ALL_MOVES, (i, m) => {
-    const slice = i % N_SLICE, flip = (i / N_SLICE) | 0;
-    return mvFlip[flip * 18 + m] * N_SLICE + mvSlice[slice * 18 + m];
-  });
+  prTwistSlice = buildPruningPair(N_SLICE, SLICE_SOLVED, mvTwist, mvSlice);
+  prFlipSlice = buildPruningPair(N_SLICE, SLICE_SOLVED, mvFlip, mvSlice);
   // The joint orientation table: exact distance to solve twist and flip together (positions ignored).
   // At 2187 * 2048 entries it is the strongest of the three phase-1 heuristics on most nodes.
-  prTwistFlip = buildPruning(twistCoord.size * flipCoord.size, 0, ALL_MOVES, (i, m) => {
-    const flip = i % flipCoord.size, twist = (i / flipCoord.size) | 0;
-    return mvTwist[twist * 18 + m] * flipCoord.size + mvFlip[flip * 18 + m];
-  });
+  prTwistFlip = buildPruningPair(flipCoord.size, 0, mvTwist, mvFlip);
   const phase2Step = (coordMove) => (i, m) => {
     const parity = i % 2;
     const slice2 = ((i / 2) | 0) % 24;
@@ -342,6 +334,31 @@ function initTables() {
   };
   prUrfSlicePar = buildPruning(urfToDlf.size * 48, 0, MOVES_PHASE2, phase2Step(mvUrfToDlf));
   prUrDfSlicePar = buildPruning(URDF_STATES * 48, 0, MOVES_PHASE2, phase2Step(mvUrToDf));
+}
+
+/**
+ * Breadth-first distances over a product coordinate a * sizeB + b whose two halves move by move
+ * tables (the three phase-1 tables). Decoding the halves once per state, instead of once per
+ * neighbour, builds the same table faster; the layout matches buildPruning's exactly.
+ */
+function buildPruningPair(sizeB, goal, mvA, mvB) {
+  const size = mvA.length / 18 * sizeB;
+  const dist = new Int8Array(size).fill(-1);
+  dist[goal] = 0;
+  const queue = new Int32Array(size);
+  let head = 0, tail = 0;
+  queue[tail++] = goal;
+  while (head < tail) {
+    const cur = queue[head++];
+    const d = dist[cur] + 1;
+    const a = (cur / sizeB) | 0, b = cur % sizeB;
+    const aRow = a * 18, bRow = b * 18;
+    for (let k = 0; k < 18; k++) {
+      const nxt = mvA[aRow + k] * sizeB + mvB[bRow + k];
+      if (dist[nxt] === -1) { dist[nxt] = d; queue[tail++] = nxt; }
+    }
+  }
+  return dist;
 }
 
 // ------------------------------------------------------------------ the search
@@ -371,7 +388,7 @@ function mergedUrToDf(urUl, ubDf) {
 }
 
 // Phase-1 child ordering is applied only above this depth (see phase1).
-const ORDER_DEPTH = 5;
+const ORDER_DEPTH = 8;
 
 // Per-depth scratch for phase 1's child ordering (depth < 64, at most 15 successors a node).
 const P1D = new Int32Array(64 * 16), P1M = new Int32Array(64 * 16);
@@ -461,24 +478,24 @@ function searchView(cube, state) {
       // Near the root, visit children in increasing heuristic order: promising prefixes first, so a short
       // solution (and the tighter bound it sets) is found early. Deeper down the plain order is cheaper.
       const base = depth * 16;
+      const fR = flip * 18, tR = twist * 18, sR = slice * 18;
       let cnt = 0;
       for (let k = 0; k < next.length; k++) {
         const m = next[k];
-        const f2 = mvFlip[flip * 18 + m], t2 = mvTwist[twist * 18 + m], s2 = mvSlice[slice * 18 + m];
-        const d = dist1(f2, t2, s2);
+        const f2 = mvFlip[fR + m], t2 = mvTwist[tR + m], s2 = mvSlice[sR + m];
+        const d = Math.max(prFlipSlice[f2 * N_SLICE + s2], prTwistSlice[t2 * N_SLICE + s2]);
         if (d > togo - 1) continue;
         let j = cnt++;
         while (j > 0 && P1D[base + j - 1] > d) {
           P1D[base + j] = P1D[base + j - 1]; P1M[base + j] = P1M[base + j - 1];
-          P1F[base + j] = P1F[base + j - 1]; P1T[base + j] = P1T[base + j - 1]; P1S[base + j] = P1S[base + j - 1];
           j--;
         }
-        P1D[base + j] = d; P1M[base + j] = m; P1F[base + j] = f2; P1T[base + j] = t2; P1S[base + j] = s2;
+        P1D[base + j] = d; P1M[base + j] = m;
       }
       for (let k = 0; k < cnt; k++) {
         const m = P1M[base + k];
         path[depth] = m;
-        phase1(depth + 1, togo - 1, P1F[base + k], P1T[base + k], P1S[base + k], (m / 3) | 0);
+        phase1(depth + 1, togo - 1, mvFlip[fR + m], mvTwist[tR + m], mvSlice[sR + m], (m / 3) | 0);
         if (state.stop) return;
       }
       return;
@@ -509,23 +526,60 @@ function invertMoves(moves) {
   return out;
 }
 
+// ------------------------------------------------------------------ symmetry views
+//
+// The two-phase split privileges the U/D axis. Relabelling the whole cube by a whole-cube rotation
+// (positions and colours renamed together, a cube-group isomorphism) makes another pair of faces the
+// U/D axis, and the search then finds genuinely different solutions. Two rotations are used beside
+// the identity: rotA cycles U->F->D->B->U about the R axis, rotB cycles U->L->D->R->U about the F
+// axis. PERM moves the sticker at index i to index PERM[i]; SIGMA maps an old face index to its new
+// face index (for relabelling colours), and a solution move found in a view maps back through
+// SIGMA_INV with its power unchanged (proper rotations preserve clockwise sense).
+const VIEWS = [
+  { perm: null, sigma: [0, 1, 2, 3, 4, 5] },
+  { perm: [18, 19, 20, 21, 22, 23, 24, 25, 26, 15, 12, 9, 16, 13, 10, 17, 14, 11, 27, 28, 29, 30, 31, 32, 33, 34, 35, 53, 52, 51, 50, 49, 48, 47, 46, 45, 38, 41, 44, 37, 40, 43, 36, 39, 42, 8, 7, 6, 5, 4, 3, 2, 1, 0], sigma: [2, 1, 3, 5, 4, 0] },
+  { perm: [42, 39, 36, 43, 40, 37, 44, 41, 38, 6, 3, 0, 7, 4, 1, 8, 5, 2, 24, 21, 18, 25, 22, 19, 26, 23, 20, 15, 12, 9, 16, 13, 10, 17, 14, 11, 33, 30, 27, 34, 31, 28, 35, 32, 29, 47, 50, 53, 46, 49, 52, 45, 48, 51], sigma: [4, 0, 2, 1, 3, 5] },
+];
+for (const v of VIEWS) {
+  v.sigmaInv = new Array(6);
+  for (let f = 0; f < 6; f++) v.sigmaInv[v.sigma[f]] = f;
+}
+
+/** The facelet string of the same cube seen in a view's frame (identity view: unchanged). */
+function viewFacelets(s, view) {
+  if (view.perm === null) return s;
+  const out = new Array(54);
+  for (let i = 0; i < 54; i++) out[view.perm[i]] = FACE_NAMES[view.sigma[FACE_NAMES.indexOf(s[i])]];
+  return out.join('');
+}
+
+/** Maps a solution found in a view's frame back to moves of the original cube. */
+function viewMovesBack(moves, view) {
+  if (view.perm === null) return moves;
+  return moves.map((m) => view.sigmaInv[(m / 3) | 0] * 3 + (m % 3));
+}
+
 const moveName = (m) => FACE_NAMES[(m / 3) | 0] + ['', '2', "'"][m % 3];
 
 /**
- * Solves one cube given its facelet string: the cube and its inverse, each under the node budget, keeping
- * the shortest solution found. The inverse search starts from the best length the first search found, so
- * it only looks for something strictly shorter.
+ * Solves one cube given its facelet string: every symmetry view of the cube, and in each view the
+ * cube and its inverse, each search under the node budget and starting from the best length found
+ * so far (so later searches only hunt for something strictly shorter). Keeps the shortest solution.
  */
 function solveCube(facelets, budgetPerView) {
   const original = cubeFromFacelets(facelets);
   if (original === null) return null;
   let best = null, bestLen = 25;
-  for (const inverse of [false, true]) {
-    const state = { best: null, bestLen, nodes: 0, budget: budgetPerView, stop: false, path: new Int8Array(64) };
-    searchView(inverse ? original.inverted() : original, state);
-    if (state.best === null) continue;
-    const moves = inverse ? invertMoves(state.best) : state.best;
-    if (moves.length < bestLen) { best = moves; bestLen = moves.length; }
+  for (const view of VIEWS) {
+    const viewCube = view.perm === null ? original : cubeFromFacelets(viewFacelets(facelets, view));
+    if (viewCube === null) continue;
+    for (const inverse of [false, true]) {
+      const state = { best: null, bestLen, nodes: 0, budget: budgetPerView, stop: false, path: new Int8Array(64) };
+      searchView(inverse ? viewCube.inverted() : viewCube, state);
+      if (state.best === null) continue;
+      const moves = viewMovesBack(inverse ? invertMoves(state.best) : state.best, view);
+      if (moves.length < bestLen) { best = moves; bestLen = moves.length; }
+    }
   }
   // Safety net, never expected to run: a plain deep search if the bounded search found nothing, and a
   // replay check of whatever is returned (a wrong answer scores the same as none, so be sure).
@@ -544,7 +598,7 @@ function solveCube(facelets, budgetPerView) {
 
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const NODES_PER_VIEW = 4000000; // per view (the cube, and its inverse)
+const NODES_PER_VIEW = 3000000; // per view (three rotation frames, each with the cube and its inverse)
 
 initTables();
 
